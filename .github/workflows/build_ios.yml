@@ -6,6 +6,8 @@ on:
 jobs:
   build-ios:
     name: Build Signed iOS IPA
+    # April 2027 (Apple warning 90725): iOS/iPadOS uploads must be built with the iOS 27 SDK (Xcode 27+).
+    # Before then, check that this runner image ships Xcode 27 and move `runs-on` if it does not.
     runs-on: macos-26
 
     steps:
