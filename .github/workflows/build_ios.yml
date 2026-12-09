@@ -54,8 +54,9 @@ jobs:
           PP_PATH=$RUNNER_TEMP/build_pp.mobileprovision
           KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
 
-          echo "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o $CERTIFICATE_PATH
-          echo "$BUILD_PROVISION_PROFILE_BASE64" | base64 --decode -o $PP_PATH
+          # Strip stray whitespace/newlines a pasted secret may carry before decoding
+          echo -n "$BUILD_CERTIFICATE_BASE64" | tr -d ' \r\n' | base64 --decode -o $CERTIFICATE_PATH
+          echo -n "$BUILD_PROVISION_PROFILE_BASE64" | tr -d ' \r\n' | base64 --decode -o $PP_PATH
 
           security create-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
           security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
@@ -65,8 +66,35 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
           security list-keychains -s $KEYCHAIN_PATH $(security list-keychains | xargs)
 
-          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-          cp $PP_PATH ~/Library/MobileDevice/Provisioning\ Profiles/
+          security cms -D -i $PP_PATH > $RUNNER_TEMP/profile.plist
+          PROFILE_NAME=$(plutil -extract Name raw $RUNNER_TEMP/profile.plist)
+          PROFILE_UUID=$(plutil -extract UUID raw $RUNNER_TEMP/profile.plist)
+          TEAM_ID=$(plutil -extract TeamIdentifier.0 raw $RUNNER_TEMP/profile.plist)
+          APP_ID=$(plutil -extract Entitlements.application-identifier raw $RUNNER_TEMP/profile.plist)
+          BUNDLE_ID=$(echo "$APP_ID" | sed "s/^$TEAM_ID\.//")
+
+          # Xcode 16+ reads UserData/Provisioning Profiles; older Xcode reads MobileDevice. Install to both, named by UUID.
+          for DIR in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            mkdir -p "$DIR"
+            cp "$PP_PATH" "$DIR/$PROFILE_UUID.mobileprovision"
+          done
+
+          # Diagnostics (no secret values): which profile CI is actually using
+          echo "Profile: $PROFILE_NAME ($PROFILE_UUID)"
+          echo "Team: $TEAM_ID  Bundle: $BUNDLE_ID"
+          echo "Created: $(plutil -extract CreationDate raw $RUNNER_TEMP/profile.plist)  Expires: $(plutil -extract ExpirationDate raw $RUNNER_TEMP/profile.plist)"
+          for KEY in aps-environment com.apple.developer.associated-domains; do
+            if grep -q "<key>$KEY</key>" $RUNNER_TEMP/profile.plist; then
+              echo "Profile has: $KEY"
+            else
+              echo "::error::The provisioning profile in BUILD_PROVISION_PROFILE_BASE64 is missing $KEY. Regenerate it in the Apple portal and update the secret."
+              exit 1
+            fi
+          done
+
+          echo "PROFILE_NAME=$PROFILE_NAME" >> $GITHUB_ENV
+          echo "TEAM_ID=$TEAM_ID" >> $GITHUB_ENV
+          echo "BUNDLE_ID=$BUNDLE_ID" >> $GITHUB_ENV
 
       - name: Install CocoaPods dependencies
         run: |
@@ -81,11 +109,18 @@ jobs:
           <plist version="1.0">
           <dict>
               <key>method</key>
-              <string>app-store</string>
+              <string>app-store-connect</string>
+              <key>signingStyle</key>
+              <string>manual</string>
+              <key>teamID</key>
+              <string>${{ env.TEAM_ID }}</string>
+              <key>provisioningProfiles</key>
+              <dict>
+                  <key>${{ env.BUNDLE_ID }}</key>
+                  <string>${{ env.PROFILE_NAME }}</string>
+              </dict>
               <key>uploadSymbols</key>
               <true/>
-              <key>uploadBitcode</key>
-              <false/>
           </dict>
           </plist>
           EOF
